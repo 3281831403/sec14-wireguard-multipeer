@@ -21,6 +21,7 @@ import re
 ERROR = "invalid wireguard record"
 STAGES = ("parse", "handshake", "derive", "replay", "route", "emit")
 HEX_PATTERN = re.compile(r"[0-9a-f]+")
+BLOB_PATTERN = re.compile(r"[0-9a-fA-F]+")
 DIGITS = re.compile(r"[0-9]+")
 IPV4_PATTERN = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
 ENDPOINT_PATTERN = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}:[0-9]{1,5}")
@@ -41,10 +42,15 @@ def _text(value, limit):
 
 
 def _hex(value, limit):
-    text = _text(value, limit).lower()
-    if text.startswith("0x"):
-        text = text[2:]
+    text = _text(value, limit)
     if len(text) % 2 or not HEX_PATTERN.fullmatch(text):
+        raise ValueError(ERROR)
+    return text
+
+
+def _blob(value, limit):
+    text = _text(value, limit).lower()
+    if len(text) % 2 or not BLOB_PATTERN.fullmatch(text):
         raise ValueError(ERROR)
     return text
 
@@ -80,7 +86,7 @@ def _network(text):
     address, sep, length = body.partition("/")
     if not sep:
         raise ValueError(ERROR)
-    prefix = _uint(length, 40)
+    prefix = _uint(length, 32)
     return {"address": _ipv4(address), "length": prefix}
 
 
@@ -88,7 +94,7 @@ def parse_peer_table(text):
     """Decode the peer table and close its allowed prefixes."""
     body = _text(text, MAX_RECORD)
     peers = []
-    seen_prefixes = set()
+    seen_networks = set()
     for chunk in body.split(";"):
         fields = {}
         for part in chunk.split("|"):
@@ -104,20 +110,26 @@ def parse_peer_table(text):
         if len(pubkey) != 64:
             raise ValueError(ERROR)
         allowed = []
+        own = set()
         for item in fields["allowed"].split(","):
             network = _network(item)
             key = (network["address"], network["length"])
-            if len(seen_prefixes) > 64:
+            if key in seen_networks:
                 raise ValueError(ERROR)
-            seen_prefixes.add(key)
+            own.add(key)
             allowed.append(network)
         if not 1 <= len(allowed) <= MAX_PREFIXES:
             raise ValueError(ERROR)
         endpoint = _text(fields["endpoint"], 32)
         if not ENDPOINT_PATTERN.fullmatch(endpoint):
             raise ValueError(ERROR)
+        host, _, port = endpoint.partition(":")
+        _ipv4(host)
+        if not 0 <= int(port) <= 65535:
+            raise ValueError(ERROR)
         if any(peer["pubkey"] == pubkey for peer in peers):
             raise ValueError(ERROR)
+        seen_networks.update(own)
         peers.append(
             {"pubkey": pubkey, "allowed": tuple(allowed), "endpoint": endpoint}
         )
@@ -184,7 +196,7 @@ def parse_transport(text):
         fields[name] = value
     if len(fields) != 5 or fields["type"] != "4":
         raise ValueError(ERROR)
-    payload = _hex(fields["payload"], 2048)
+    payload = _blob(fields["payload"], 2048)
     if len(payload) < 2:
         raise ValueError(ERROR)
     return {
@@ -210,7 +222,7 @@ def build_transcript(messages):
 
 def compute_mac1(handshake, secret):
     """Derive the authentication tag over the initiation fields."""
-    key = bytes.fromhex(_hex(secret, 128))
+    key = bytes.fromhex(_blob(secret, 128))
     message = build_transcript(
         [
             str(handshake["sender"]),
@@ -225,24 +237,24 @@ def compute_mac1(handshake, secret):
 def verify_mac1(handshake, secret):
     """Check the initiation tag over its whole width."""
     expected = compute_mac1(handshake, secret)
-    if not hmac.compare_digest(handshake["mac1"][:8], expected[:8]):
+    if not hmac.compare_digest(handshake["mac1"], expected):
         return {"state": "rejected", "reason": "bad_mac1", "mac": ""}
     return {"state": "ok", "reason": "", "mac": handshake["mac1"]}
 
 
 def derive_keys(handshake, responder_ephemeral, secret, psk=None):
     """Derive the transport key from both ephemerals and the static key."""
-    responder = _hex(responder_ephemeral, 64)
+    responder = _blob(responder_ephemeral, 64)
     if len(responder) != 64:
         raise ValueError(ERROR)
     chaining = build_transcript(
-        [handshake["static"], responder, handshake["ephemeral"]]
+        [handshake["static"], handshake["ephemeral"], responder]
     )
-    key = hmac.new(bytes.fromhex(_hex(secret, 128)), bytes.fromhex(chaining), hashlib.sha256)
+    key = hmac.new(bytes.fromhex(_blob(secret, 128)), bytes.fromhex(chaining), hashlib.sha256)
     transport = key.hexdigest()
     if psk:
         transport = hmac.new(
-            bytes.fromhex(transport), bytes.fromhex(_hex(psk, 64)), hashlib.sha256
+            bytes.fromhex(transport), bytes.fromhex(_blob(psk, 64)), hashlib.sha256
         ).hexdigest()
     return {"chaining": chaining, "transport": transport[:32]}
 
@@ -251,7 +263,7 @@ def check_counter(transport, pubkey, counters):
     """Advance the per peer counter only when it strictly increases."""
     state = _snapshot(counters)
     last = int(state.get(pubkey, -1))
-    if transport["counter"] < last:
+    if transport["counter"] <= last:
         return {"state": "rejected", "reason": "replayed_counter", "next": state}
     advance = dict(state)
     advance[pubkey] = int(transport["counter"])
@@ -260,8 +272,7 @@ def check_counter(transport, pubkey, counters):
 
 def _prefix_match(address, network, length):
     if length == 0:
-        return False
-    bits = 0
+        return True
     for index in range(4):
         shift = 8
         while shift:
@@ -270,11 +281,11 @@ def _prefix_match(address, network, length):
             right = 1 if address[index] & mask else 0
             if left != right:
                 return False
-            bits += 1
             shift -= 1
-            if bits == length:
+            length -= 1
+            if length == 0:
                 return True
-    return bits >= length
+    return True
 
 
 def route_lookup(peers, address):
@@ -285,12 +296,11 @@ def route_lookup(peers, address):
     best_length = -1
     for peer in peers:
         for network in peer["allowed"]:
+            if network["length"] <= best_length:
+                continue
             if _prefix_match(octets, network, network["length"]):
                 best = peer["pubkey"]
                 best_length = network["length"]
-                break
-        if best_length >= 0:
-            break
     if best_length < 0:
         result["reason"] = "no_route"
         return result
@@ -303,7 +313,7 @@ def _reject(result, stage, reason):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         peer="",
         transport="",
         counter=0,
@@ -338,7 +348,7 @@ def process_packet(handshake_text, peer_table, transport_text, secret, now, coun
     if checked["state"] != "ok":
         return _reject(result, "handshake", checked["reason"])
     skew = int(policy.get("skew", DEFAULT_SKEW))
-    if abs(now - handshake["timestamp"]) >= skew:
+    if abs(now - handshake["timestamp"]) > skew:
         return _reject(result, "handshake", "stale_handshake")
     try:
         keys = derive_keys(
